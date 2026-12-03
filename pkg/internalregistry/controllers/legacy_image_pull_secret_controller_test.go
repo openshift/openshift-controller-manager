@@ -7,7 +7,10 @@ import (
 
 	"golang.org/x/exp/slices"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	listers "k8s.io/client-go/listers/core/v1"
@@ -35,6 +38,19 @@ func TestLegacyImagePullSecretControllerSync_DeletionPaths(t *testing.T) {
 		return s
 	}
 
+	// mkTokenSecret is the legacy token secret that a legacy managed image pull
+	// secret points at via the token-secret.name annotation. sync() is expected
+	// to delete it before clearing the finalizer.
+	mkTokenSecret := func() *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ns1",
+				Name:      "token-abc",
+			},
+			Type: corev1.SecretTypeServiceAccountToken,
+		}
+	}
+
 	withFinalizer := func(s *corev1.Secret) {
 		s.Finalizers = append(s.Finalizers, "openshift.io/legacy-token")
 	}
@@ -49,30 +65,66 @@ func TestLegacyImagePullSecretControllerSync_DeletionPaths(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name          string
-		secret        *corev1.Secret // object stored in the API server
-		cachedSecret  *corev1.Secret // object returned by the informer lister (nil → same as secret)
-		wantFinalizer bool           // whether legacy-token should still be present after sync
-		wantErr       bool
+		name string
+		// object stored in the API server
+		secret *corev1.Secret
+		// object returned by the informer lister (nil → same as secret)
+		cachedSecret *corev1.Secret
+		// whether the paired legacy token secret exists in the API server
+		seedTokenSecret bool
+		// omit the secret itself from the API server, leaving it only in the
+		// informer cache, so that the finalizer patch returns NotFound
+		omitSecretFromAPI bool
+		// finalizers expected on the secret after sync (nil → none)
+		wantFinalizers []string
+		// whether the paired legacy token secret must be gone after sync
+		wantTokenSecretDeleted bool
+		wantErr                bool
 	}{
 		{
 			// Core fix for OCPBUGS-100179: a secret that has deletionTimestamp set and
 			// the legacy-token finalizer but lacks the token-secret.name annotation
 			// (i.e. has already transitioned to the "bound" auth type) must have its
 			// finalizer removed so that namespace deletion can complete.
-			name:          "stuck secret: deletionTimestamp set, finalizer present, no token-secret.name annotation",
-			secret:        mkSecret(withDeletionTimestamp, withFinalizer),
-			wantFinalizer: false,
+			name:   "stuck secret: deletionTimestamp set, finalizer present, no token-secret.name annotation",
+			secret: mkSecret(withDeletionTimestamp, withFinalizer),
 		},
 		{
-			name:          "normal deletion: deletionTimestamp set, finalizer and annotation both present",
-			secret:        mkSecret(withDeletionTimestamp, withFinalizer, withTokenAnnotation),
-			wantFinalizer: false,
+			// The paired token secret must actually be deleted, not merely skipped
+			// because it happens to be absent.
+			name:                   "normal deletion: deletionTimestamp set, finalizer and annotation both present",
+			secret:                 mkSecret(withDeletionTimestamp, withFinalizer, withTokenAnnotation),
+			seedTokenSecret:        true,
+			wantTokenSecretDeleted: true,
 		},
 		{
-			name:          "deletion already complete: deletionTimestamp set, finalizer already gone",
-			secret:        mkSecret(withDeletionTimestamp),
-			wantFinalizer: false,
+			// A token secret that is already gone must not fail the sync: the Delete
+			// swallows NotFound and the finalizer is still cleared.
+			name:            "normal deletion with token secret already gone",
+			secret:          mkSecret(withDeletionTimestamp, withFinalizer, withTokenAnnotation),
+			seedTokenSecret: false,
+		},
+		{
+			// The index arithmetic in the JSON Patch is the core of this change, so
+			// pin the contract when legacy-token is not at index 0: it is removed and
+			// the unrelated finalizer survives untouched.
+			name: "sibling finalizers: legacy-token removed at index > 0, other finalizer survives",
+			secret: mkSecret(withDeletionTimestamp, func(s *corev1.Secret) {
+				s.Finalizers = []string{"example.com/other", "openshift.io/legacy-token"}
+			}),
+			wantFinalizers: []string{"example.com/other"},
+		},
+		{
+			name:   "deletion already complete: deletionTimestamp set, finalizer already gone",
+			secret: mkSecret(withDeletionTimestamp),
+		},
+		{
+			// The secret finished deleting between the cache read and the patch.
+			// There is nothing left to unblock, so NotFound is swallowed rather
+			// than requeued: returning it would only log a transient error.
+			name:              "secret already gone: finalizer patch returns NotFound",
+			secret:            mkSecret(withDeletionTimestamp, withFinalizer),
+			omitSecretFromAPI: true,
 		},
 		{
 			// The JSON Patch "test" op verifies the finalizer is still at the cached index
@@ -91,7 +143,14 @@ func TestLegacyImagePullSecretControllerSync_DeletionPaths(t *testing.T) {
 			if tc.cachedSecret == nil {
 				tc.cachedSecret = tc.secret
 			}
-			client := fake.NewClientset(tc.secret)
+			var objects []runtime.Object
+			if !tc.omitSecretFromAPI {
+				objects = append(objects, tc.secret)
+			}
+			if tc.seedTokenSecret {
+				objects = append(objects, mkTokenSecret())
+			}
+			client := fake.NewClientset(objects...)
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			if err := indexer.Add(tc.cachedSecret); err != nil {
 				t.Fatal(err)
@@ -104,36 +163,42 @@ func TestLegacyImagePullSecretControllerSync_DeletionPaths(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("sync() error = %v, wantErr %v", err, tc.wantErr)
 			}
-			if tc.wantErr {
+			if tc.wantErr || tc.omitSecretFromAPI {
 				return
 			}
 			actual, err := client.CoreV1().Secrets(tc.secret.Namespace).Get(ctx, tc.secret.Name, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			hasFinalizer := slices.Contains(actual.Finalizers, "openshift.io/legacy-token")
-			if hasFinalizer != tc.wantFinalizer {
-				t.Errorf("openshift.io/legacy-token finalizer present = %v, want %v", hasFinalizer, tc.wantFinalizer)
+			if !slices.Equal(actual.Finalizers, tc.wantFinalizers) {
+				t.Errorf("finalizers after sync = %v, want %v", actual.Finalizers, tc.wantFinalizers)
+			}
+			if tc.wantTokenSecretDeleted {
+				_, err := client.CoreV1().Secrets("ns1").Get(ctx, "token-abc", metav1.GetOptions{})
+				if !errors.IsNotFound(err) {
+					t.Errorf("paired token secret ns1/token-abc: got err %v, want NotFound (sync must delete it)", err)
+				}
 			}
 		})
 	}
 }
 
-// TestLegacyImagePullSecretControllerFilterFunc verifies that the informer
-// FilterFunc correctly enqueues (or ignores) secrets based on the new rule:
-// a Dockercfg secret being deleted that still carries the legacy-token
-// finalizer must reach the queue even without the token-secret.name annotation.
-func TestLegacyImagePullSecretControllerFilterFunc(t *testing.T) {
+// TestNeedsLegacyImagePullSecretSync table-tests the informer filter predicate
+// directly. The predicate is pure, so it is asserted on its return value rather
+// than observed through an informer: the previous informer-based version read
+// c.queue after HasSynced, which does not cover event-handler delivery, so a
+// regressed filter could have passed the negative cases silently.
+func TestNeedsLegacyImagePullSecretSync(t *testing.T) {
 	now := metav1.Now()
 
 	testCases := []struct {
-		name         string
-		secret       *corev1.Secret
-		wantEnqueued bool
+		name string
+		obj  any
+		want bool
 	}{
 		{
-			name: "stuck secret: deletionTimestamp, finalizer, no annotation — must be enqueued",
-			secret: &corev1.Secret{
+			name: "stuck secret: deletionTimestamp, finalizer, no annotation",
+			obj: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace:         "ns1",
 					Name:              "dockercfg-stuck",
@@ -142,11 +207,24 @@ func TestLegacyImagePullSecretControllerFilterFunc(t *testing.T) {
 				},
 				Type: corev1.SecretTypeDockercfg,
 			},
-			wantEnqueued: true,
+			want: true,
 		},
 		{
-			name: "live secret with annotation — must be enqueued",
-			secret: &corev1.Secret{
+			name: "stuck secret with sibling finalizers",
+			obj: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "ns1",
+					Name:              "dockercfg-stuck-sibling",
+					Finalizers:        []string{"example.com/other", "openshift.io/legacy-token"},
+					DeletionTimestamp: &now,
+				},
+				Type: corev1.SecretTypeDockercfg,
+			},
+			want: true,
+		},
+		{
+			name: "live secret with annotation",
+			obj: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace:   "ns1",
 					Name:        "dockercfg-legacy",
@@ -154,11 +232,24 @@ func TestLegacyImagePullSecretControllerFilterFunc(t *testing.T) {
 				},
 				Type: corev1.SecretTypeDockercfg,
 			},
-			wantEnqueued: true,
+			want: true,
 		},
 		{
-			name: "live secret, finalizer but no annotation, no deletionTimestamp — must not be enqueued",
-			secret: &corev1.Secret{
+			name: "deleting secret with annotation but no finalizer",
+			obj: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "ns1",
+					Name:              "dockercfg-annotated",
+					Annotations:       map[string]string{"openshift.io/token-secret.name": "token-abc"},
+					DeletionTimestamp: &now,
+				},
+				Type: corev1.SecretTypeDockercfg,
+			},
+			want: true,
+		},
+		{
+			name: "live secret, finalizer but no annotation, no deletionTimestamp",
+			obj: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace:  "ns1",
 					Name:       "dockercfg-bound",
@@ -166,11 +257,23 @@ func TestLegacyImagePullSecretControllerFilterFunc(t *testing.T) {
 				},
 				Type: corev1.SecretTypeDockercfg,
 			},
-			wantEnqueued: false,
+			want: false,
 		},
 		{
-			name: "wrong secret type — must not be enqueued",
-			secret: &corev1.Secret{
+			name: "deleting secret with neither finalizer nor annotation",
+			obj: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "ns1",
+					Name:              "dockercfg-plain",
+					DeletionTimestamp: &now,
+				},
+				Type: corev1.SecretTypeDockercfg,
+			},
+			want: false,
+		},
+		{
+			name: "wrong secret type",
+			obj: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace:   "ns1",
 					Name:        "opaque-secret",
@@ -178,41 +281,78 @@ func TestLegacyImagePullSecretControllerFilterFunc(t *testing.T) {
 				},
 				Type: corev1.SecretTypeOpaque,
 			},
-			wantEnqueued: false,
+			want: false,
+		},
+		{
+			name: "wrong secret type, deleting with finalizer",
+			obj: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "ns1",
+					Name:              "opaque-stuck",
+					Finalizers:        []string{"openshift.io/legacy-token"},
+					DeletionTimestamp: &now,
+				},
+				Type: corev1.SecretTypeOpaque,
+			},
+			want: false,
+		},
+		{
+			name: "not a secret",
+			obj:  &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "cm"}},
+			want: false,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			client := fake.NewClientset(tc.secret)
-			factory := informers.NewSharedInformerFactory(client, 0)
-			secretInformer := factory.Core().V1().Secrets()
-
-			c := NewLegacyImagePullSecretController(client, secretInformer)
-
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-
-			factory.Start(ctx.Done())
-			if !cache.WaitForCacheSync(ctx.Done(), secretInformer.Informer().HasSynced) {
-				t.Fatal("informer cache never synced")
-			}
-
-			wantKey := tc.secret.Namespace + "/" + tc.secret.Name
-			if tc.wantEnqueued {
-				if c.queue.Len() == 0 {
-					t.Fatalf("expected %q in queue but queue is empty", wantKey)
-				}
-				key, _ := c.queue.Get()
-				defer c.queue.Done(key)
-				if key != wantKey {
-					t.Errorf("queue got key %q, want %q", key, wantKey)
-				}
-			} else {
-				if c.queue.Len() != 0 {
-					t.Errorf("expected empty queue but got %d item(s)", c.queue.Len())
-				}
+			if got := needsLegacyImagePullSecretSync(tc.obj); got != tc.want {
+				t.Errorf("needsLegacyImagePullSecretSync() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestLegacyImagePullSecretControllerEnqueues checks that the constructor
+// actually wires needsLegacyImagePullSecretSync into the informer and that a
+// passing secret reaches the workqueue. The predicate itself is covered by
+// TestNeedsLegacyImagePullSecretSync; this only covers the wiring, so it polls
+// for the key instead of sampling the queue once after HasSynced.
+func TestLegacyImagePullSecretControllerEnqueues(t *testing.T) {
+	now := metav1.Now()
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "ns1",
+			Name:              "dockercfg-stuck",
+			Finalizers:        []string{"openshift.io/legacy-token"},
+			DeletionTimestamp: &now,
+		},
+		Type: corev1.SecretTypeDockercfg,
+	}
+
+	client := fake.NewClientset(secret)
+	factory := informers.NewSharedInformerFactory(client, 0)
+	secretInformer := factory.Core().V1().Secrets()
+
+	c := NewLegacyImagePullSecretController(client, secretInformer)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	factory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(ctx.Done(), secretInformer.Informer().HasSynced) {
+		t.Fatal("informer cache never synced")
+	}
+
+	err := wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
+		return c.queue.Len() > 0, nil
+	})
+	if err != nil {
+		t.Fatalf("secret was never enqueued: %v", err)
+	}
+
+	key, _ := c.queue.Get()
+	defer c.queue.Done(key)
+	if want := "ns1/dockercfg-stuck"; key != want {
+		t.Errorf("queue got key %q, want %q", key, want)
 	}
 }

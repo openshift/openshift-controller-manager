@@ -30,6 +30,37 @@ type legacyImagePullSecretController struct {
 	queue      workqueue.RateLimitingInterface
 }
 
+// needsLegacyImagePullSecretSync is the informer FilterFunc for this
+// controller: it reports whether obj is an image pull secret that sync() has
+// anything to do with.
+//
+// It is a package-level function rather than a closure so that it can be
+// table-tested directly as the pure predicate it is, without standing up an
+// informer to observe it indirectly.
+func needsLegacyImagePullSecretSync(obj any) bool {
+	secret, ok := obj.(*corev1.Secret)
+	if !ok {
+		return false
+	}
+	if secret.Type != corev1.SecretTypeDockercfg {
+		// not an image pull secret
+		return false
+	}
+	// A secret being deleted that still carries the finalizer must reach
+	// sync() even after the token-secret.name annotation has been removed
+	// (i.e. the secret has transitioned to the "bound" auth type but the
+	// finalizer was never cleared). Without this, sync() is never invoked
+	// and namespaces are stuck in Terminating indefinitely.
+	if !secret.DeletionTimestamp.IsZero() && slices.Contains(secret.Finalizers, "openshift.io/legacy-token") {
+		return true
+	}
+	if _, ok = secret.Annotations["openshift.io/token-secret.name"]; !ok {
+		// does not appear to be a legacy managed image pull secret
+		return false
+	}
+	return true
+}
+
 func NewLegacyImagePullSecretController(client kubernetes.Interface, secrets informers.SecretInformer) *legacyImagePullSecretController {
 	c := &legacyImagePullSecretController{
 		client:     client,
@@ -38,29 +69,7 @@ func NewLegacyImagePullSecretController(client kubernetes.Interface, secrets inf
 		queue:      workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "legacy-image-pull-secrets"),
 	}
 	secrets.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
-		FilterFunc: func(obj any) bool {
-			secret, ok := obj.(*corev1.Secret)
-			if !ok {
-				return false
-			}
-			if secret.Type != corev1.SecretTypeDockercfg {
-				// not an image pull secret
-				return false
-			}
-			// A secret being deleted that still carries the finalizer must reach
-			// sync() even after the token-secret.name annotation has been removed
-			// (i.e. the secret has transitioned to the "bound" auth type but the
-			// finalizer was never cleared). Without this, sync() is never invoked
-			// and namespaces are stuck in Terminating indefinitely.
-			if !secret.DeletionTimestamp.IsZero() && slices.Contains(secret.Finalizers, "openshift.io/legacy-token") {
-				return true
-			}
-			if _, ok = secret.Annotations["openshift.io/token-secret.name"]; !ok {
-				// does not appear to be a legacy managed image pull secret
-				return false
-			}
-			return true
-		},
+		FilterFunc: needsLegacyImagePullSecretSync,
 		Handler: cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj any) {
 				key, err := cache.MetaNamespaceKeyFunc(obj)
@@ -109,17 +118,41 @@ func (c *legacyImagePullSecretController) sync(ctx context.Context, key string) 
 					return err
 				}
 			}
-			// either no token secret was specified, or it was successfully deleted.
-			// Remove the finalizer via JSON Patch (same approach as the rollback
-			// controller) so that a nil finalizers slice is never serialised with
-			// omitempty, which would leave the finalizer in place.
+			// Either no token secret was specified, or it was successfully deleted.
+			// Remove the finalizer with a JSON Patch, not an Apply.
+			//
+			// Do not "fix" this back into an Apply. The previous unforced Apply
+			// also carried InternalRegistryAuthTokenTypeAnnotation, which this
+			// controller no longer owns once the secret has transitioned to the
+			// "bound" auth type -- the bound controller took that field over. The
+			// apply was therefore rejected with a 409 conflict and the finalizer
+			// removal was discarded along with it. Forcing the apply would not be
+			// a fix either: when legacy-token is the only finalizer the slice is
+			// nil, and omitempty drops the field from the request body entirely,
+			// so SSA never clears it.
+			//
+			// A JSON Patch stakes no ownership claim and names the field
+			// explicitly, so neither failure can recur. The "test" op makes the
+			// patch atomic against a stale cache: if the finalizer is no longer at
+			// the index we read, the patch fails and the key is requeued rather
+			// than removing some other controller's finalizer. This mirrors the
+			// rollback controller's approach.
 			index := slices.Index(secret.Finalizers, "openshift.io/legacy-token")
 			patchData := []byte(fmt.Sprintf(`[`+
 				`{"op":"test","path":"/metadata/finalizers/%d","value":"openshift.io/legacy-token"},`+
 				`{"op":"remove","path":"/metadata/finalizers/%[1]d"}`+
 				`]`, index))
-			_, err = c.client.CoreV1().Secrets(ns).Patch(ctx, name, types.JSONPatchType, patchData, metav1.PatchOptions{})
-			return err
+			if _, err := c.client.CoreV1().Secrets(ns).Patch(ctx, name, types.JSONPatchType, patchData, metav1.PatchOptions{}); err != nil {
+				if errors.IsNotFound(err) {
+					// The secret is already gone, so the deletion this finalizer was
+					// blocking has completed. Requeuing would only cost a transient
+					// error log; the informer catches up either way.
+					return nil
+				}
+				return err
+			}
+			klog.V(1).InfoS("removed legacy token finalizer from image pull secret being deleted", "ns", ns, "secret", name)
+			return nil
 		}
 		// finalizer has already been removed, nothing to do, delete in progress
 		return nil
