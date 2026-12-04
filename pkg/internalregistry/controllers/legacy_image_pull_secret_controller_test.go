@@ -332,11 +332,15 @@ func TestNeedsLegacyImagePullSecretSync(t *testing.T) {
 	}
 }
 
-// TestLegacyImagePullSecretControllerEnqueues checks that the constructor
-// actually wires needsLegacyImagePullSecretSync into the informer and that a
-// passing secret reaches the workqueue. The predicate itself is covered by
-// TestNeedsLegacyImagePullSecretSync; this only covers the wiring, so it polls
-// for the key instead of sampling the queue once after HasSynced.
+// TestLegacyImagePullSecretControllerEnqueues checks the constructor connects
+// the event path end to end: a secret passing the filter reaches the workqueue
+// under the key sync() expects. It polls rather than sampling once after
+// HasSynced, so it fails closed.
+//
+// It does not pin which predicate is wired in: the fixture is positive, so any
+// permissive FilterFunc passes. Doing that would need a negative fixture, which
+// is the racy pattern this test replaced. See TestNeedsLegacyImagePullSecretSync
+// for the predicate itself.
 func TestLegacyImagePullSecretControllerEnqueues(t *testing.T) {
 	now := metav1.Now()
 	secret := &corev1.Secret{
