@@ -31,8 +31,14 @@ type legacyImagePullSecretController struct {
 }
 
 // needsLegacyImagePullSecretSync is the informer FilterFunc for this
-// controller: it reports whether obj is an image pull secret that sync() has
-// anything to do with.
+// controller: it reports whether obj is a legacy managed image pull secret, or
+// one being deleted that still carries our finalizer.
+//
+// It does not describe everything sync() acts on. A secret that passes and then
+// stops passing (the token-secret.name annotation is removed when it migrates
+// to the "bound" auth type) is dispatched to the handler one last time as a
+// synthetic OnDelete by cache.FilteringResourceEventHandler.OnUpdate, so sync()
+// still runs for it. See OCPBUGS-152019.
 //
 // It is a package-level function rather than a closure so that it can be
 // table-tested directly as the pure predicate it is, without standing up an

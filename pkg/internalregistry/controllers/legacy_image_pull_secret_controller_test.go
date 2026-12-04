@@ -280,6 +280,22 @@ func TestNeedsLegacyImagePullSecretSync(t *testing.T) {
 			want: false,
 		},
 		{
+			// The deleting-secret branch keys on our finalizer specifically, not on
+			// the presence of any finalizer: a secret being deleted while holding
+			// only someone else's finalizer is none of this controller's business.
+			name: "deleting secret with an unrelated finalizer only",
+			obj: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "ns1",
+					Name:              "dockercfg-other-finalizer",
+					Finalizers:        []string{"example.com/other"},
+					DeletionTimestamp: &now,
+				},
+				Type: corev1.SecretTypeDockercfg,
+			},
+			want: false,
+		},
+		{
 			name: "deleting secret with neither finalizer nor annotation",
 			obj: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
