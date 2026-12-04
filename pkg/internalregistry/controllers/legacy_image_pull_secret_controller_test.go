@@ -130,10 +130,26 @@ func TestLegacyImagePullSecretControllerSync_DeletionPaths(t *testing.T) {
 			// The JSON Patch "test" op verifies the finalizer is still at the cached index
 			// before removing it. If the cache is stale (finalizers differ), the patch
 			// fails and sync() should return an error so the item is requeued.
-			name:         "cache stale: cached finalizer index does not match live object",
-			secret:       mkSecret(withDeletionTimestamp, withFinalizer),
-			cachedSecret: mkSecret(withDeletionTimestamp, func(s *corev1.Secret) { s.Finalizers = []string{"other", "openshift.io/legacy-token"} }),
-			wantErr:      true,
+			name:           "cache stale: cached finalizer index does not match live object",
+			secret:         mkSecret(withDeletionTimestamp, withFinalizer),
+			cachedSecret:   mkSecret(withDeletionTimestamp, func(s *corev1.Secret) { s.Finalizers = []string{"other", "openshift.io/legacy-token"} }),
+			wantErr:        true,
+			wantFinalizers: []string{"openshift.io/legacy-token"},
+		},
+		{
+			// The case above is rejected because the cached index is out of range on
+			// the live object, which a bare "remove" would also catch. This one is
+			// what the "test" op actually exists for: the cached index (0) is in
+			// range, but holds a different finalizer on the live object. Without the
+			// "test" op the "remove" would silently delete the unrelated finalizer
+			// and report success.
+			name:   "cache stale: cached index in range but holds a different finalizer",
+			secret: mkSecret(withDeletionTimestamp, func(s *corev1.Secret) { s.Finalizers = []string{"example.com/other"} }),
+			cachedSecret: mkSecret(withDeletionTimestamp, func(s *corev1.Secret) {
+				s.Finalizers = []string{"openshift.io/legacy-token", "example.com/other"}
+			}),
+			wantErr:        true,
+			wantFinalizers: []string{"example.com/other"},
 		},
 	}
 
@@ -163,7 +179,11 @@ func TestLegacyImagePullSecretControllerSync_DeletionPaths(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("sync() error = %v, wantErr %v", err, tc.wantErr)
 			}
-			if tc.wantErr || tc.omitSecretFromAPI {
+			// A rejected patch must leave the live finalizer list untouched, so the
+			// assertion below runs for wantErr cases too. It is skipped only when the
+			// secret was deliberately omitted from the API server and so cannot be read
+			// back.
+			if tc.omitSecretFromAPI {
 				return
 			}
 			actual, err := client.CoreV1().Secrets(tc.secret.Namespace).Get(ctx, tc.secret.Name, metav1.GetOptions{})
