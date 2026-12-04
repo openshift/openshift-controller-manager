@@ -119,24 +119,14 @@ func (c *legacyImagePullSecretController) sync(ctx context.Context, key string) 
 				}
 			}
 			// Either no token secret was specified, or it was successfully deleted.
-			// Remove the finalizer with a JSON Patch, not an Apply.
-			//
-			// Do not "fix" this back into an Apply. The previous unforced Apply
-			// also carried InternalRegistryAuthTokenTypeAnnotation, which this
-			// controller no longer owns once the secret has transitioned to the
-			// "bound" auth type -- the bound controller took that field over. The
-			// apply was therefore rejected with a 409 conflict and the finalizer
-			// removal was discarded along with it. Forcing the apply would not be
-			// a fix either: when legacy-token is the only finalizer the slice is
-			// nil, and omitempty drops the field from the request body entirely,
-			// so SSA never clears it.
-			//
-			// A JSON Patch stakes no ownership claim and names the field
-			// explicitly, so neither failure can recur. The "test" op makes the
-			// patch atomic against a stale cache: if the finalizer is no longer at
-			// the index we read, the patch fails and the key is requeued rather
-			// than removing some other controller's finalizer. This mirrors the
-			// rollback controller's approach.
+			// Remove the finalizer with a JSON Patch rather than an Apply. The Apply
+			// used here previously re-asserted InternalRegistryAuthTokenTypeAnnotation,
+			// which the bound controller owns once the secret has migrated: unforced,
+			// that is rejected with a 409 and the finalizer removal is lost; forced,
+			// it steals the annotation back. A JSON Patch touches only the finalizer
+			// and claims no field ownership. The "test" op fails the patch, and the
+			// key is requeued, if the cached index no longer holds our finalizer.
+			// This mirrors the rollback controller.
 			index := slices.Index(secret.Finalizers, "openshift.io/legacy-token")
 			patchData := []byte(fmt.Sprintf(`[`+
 				`{"op":"test","path":"/metadata/finalizers/%d","value":"openshift.io/legacy-token"},`+
