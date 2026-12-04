@@ -59,6 +59,9 @@ var (
 )
 
 type importStatusCollector struct {
+	// cbCollectISCounts and cbCollectScheduledCounts are set independently by the normal and the
+	// scheduled image import controller, and are read by Collect on Prometheus scrape goroutines.
+	// Both accesses are serialized by createLock, and either may still be nil - see setCollector.
 	cbCollectISCounts        QueuedImageStreamFetcher
 	cbCollectScheduledCounts QueuedImageStreamFetcher
 	isCreated                bool
@@ -76,16 +79,40 @@ func InitializeImportCollector(
 	registerLock.Lock()
 	defer registerLock.Unlock()
 
-	if scheduled {
-		isc.cbCollectScheduledCounts = cbCollectISCounts
-	} else {
-		isc.cbCollectISCounts = cbCollectISCounts
-	}
+	isc.setCollector(scheduled, cbCollectISCounts)
 
 	if !isc.IsCreated() {
 		legacyregistry.MustRegister(&isc)
 		klog.V(4).Info("Image import controller metrics registered with prometherus")
 	}
+}
+
+// setCollector stores the callback of a single image import controller.
+//
+// The normal and the scheduled image import controller run as independent goroutines and call
+// InitializeImportCollector once each, after their own cache sync. The collector is registered with
+// Prometheus as soon as the first of them arrives, so between the two calls one of the two callbacks
+// is still nil while scrapes are already being served. Collect therefore has to tolerate a nil
+// callback rather than assume both are set.
+func (isc *importStatusCollector) setCollector(scheduled bool, cb QueuedImageStreamFetcher) {
+	isc.createLock.Lock()
+	defer isc.createLock.Unlock()
+
+	if scheduled {
+		isc.cbCollectScheduledCounts = cb
+	} else {
+		isc.cbCollectISCounts = cb
+	}
+}
+
+// collectors returns the callbacks registered so far. Either return value may be nil, both while the
+// controllers are still starting up and permanently when imageImport.disableScheduledImport is set,
+// because the scheduled image import controller is then never started at all.
+func (isc *importStatusCollector) collectors() (QueuedImageStreamFetcher, QueuedImageStreamFetcher) {
+	isc.createLock.RLock()
+	defer isc.createLock.RUnlock()
+
+	return isc.cbCollectISCounts, isc.cbCollectScheduledCounts
 }
 
 // Create satisfies the k8s metrics.Registerable interface. It is called when the metric is
@@ -109,25 +136,35 @@ func (isc *importStatusCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- errorCountDesc
 }
 
+// Collect gathers the counters of every image import controller that has registered a callback so
+// far. A controller that has not registered yet simply contributes no metrics to this scrape; the
+// nil checks keep a scrape that arrives before a controller is ready from panicking and taking the
+// whole process down, since Prometheus runs Collect on its own goroutine where neither the HTTP
+// handler nor utilruntime.HandleCrash can recover the panic.
 func (isc *importStatusCollector) Collect(ch chan<- prometheus.Metric) {
-	successCounts, errorCounts, err := isc.cbCollectISCounts()
-	if err != nil {
-		klog.Errorf("Failed to collect image import metrics: %v", err)
-		ch <- prometheus.NewInvalidMetric(successCountDesc, err)
-	} else {
-		pushSuccessCounts("false", successCounts, ch)
-		pushErrorCounts("false", errorCounts, ch)
+	cbCollectISCounts, cbCollectScheduledCounts := isc.collectors()
+
+	if cbCollectISCounts != nil {
+		successCounts, errorCounts, err := cbCollectISCounts()
+		if err != nil {
+			klog.Errorf("Failed to collect image import metrics: %v", err)
+			ch <- prometheus.NewInvalidMetric(successCountDesc, err)
+		} else {
+			pushSuccessCounts("false", successCounts, ch)
+			pushErrorCounts("false", errorCounts, ch)
+		}
 	}
 
-	successCounts, errorCounts, err = isc.cbCollectScheduledCounts()
-	if err != nil {
-		klog.Errorf("Failed to collect scheduled image import metrics: %v", err)
-		ch <- prometheus.NewInvalidMetric(errorCountDesc, err)
-		return
+	if cbCollectScheduledCounts != nil {
+		successCounts, errorCounts, err := cbCollectScheduledCounts()
+		if err != nil {
+			klog.Errorf("Failed to collect scheduled image import metrics: %v", err)
+			ch <- prometheus.NewInvalidMetric(errorCountDesc, err)
+		} else {
+			pushSuccessCounts("true", successCounts, ch)
+			pushErrorCounts("true", errorCounts, ch)
+		}
 	}
-
-	pushSuccessCounts("true", successCounts, ch)
-	pushErrorCounts("true", errorCounts, ch)
 }
 
 func (isc *importStatusCollector) ClearState() {
