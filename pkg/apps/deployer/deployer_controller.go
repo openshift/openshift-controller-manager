@@ -269,11 +269,10 @@ func (c *DeploymentController) handle(deployment *corev1.ReplicationController, 
 		// preserve deployer pods on completed deployments
 	}
 
-	deploymentCopy := deployment.DeepCopy()
-
 	// Update only if we need to transition to a new phase.
 	if appsutil.CanTransitionPhase(currentStatus, nextStatus) {
 		updatedAnnotations[appsv1.DeploymentStatusAnnotation] = string(nextStatus)
+		deploymentCopy := deployment.DeepCopy()
 		deploymentCopy.Annotations = updatedAnnotations
 
 		// If we are going to transition to failed or complete and scale is non-zero, we'll check one more
@@ -310,7 +309,9 @@ func (c *DeploymentController) nextStatus(pod *corev1.Pod, deployment *corev1.Re
 		// then we need to remove the cancel annotations from the complete deployment
 		// and emit an event letting users know their cancellation failed.
 		if appsutil.IsDeploymentCancelled(deployment) {
-			appsutil.DeleteStatusReasons(deployment)
+			// Similar to appsutil.DeleteStatusReasons
+			delete(updatedAnnotations, appsv1.DeploymentCancelledAnnotation)
+			delete(updatedAnnotations, appsv1.DeploymentStatusReasonAnnotation)
 			c.emitDeploymentEvent(deployment, corev1.EventTypeWarning, "FailedCancellation", "Succeeded before cancel recorded")
 		}
 		// Sync the internal replica annotation with the target so that we can
