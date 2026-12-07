@@ -1330,3 +1330,54 @@ func TestRolloutExceededTimeoutSeconds(t *testing.T) {
 
 	}
 }
+
+// TestHandle_cancelledDeploymentSucceeded ensures that when a deployer pod
+// succeeds for a deployment that was canceled in the meantime, the cancellation
+// annotations are removed from the updated deployment and the deployment passed
+// to handle (which comes from the shared informer cache) is not mutated.
+func TestHandle_cancelledDeploymentSucceeded(t *testing.T) {
+	for _, phase := range []appsv1.DeploymentStatus{
+		appsv1.DeploymentStatusPending,
+		appsv1.DeploymentStatusRunning,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			var updatedDeployment *corev1.ReplicationController
+
+			client := &fake.Clientset{}
+			client.AddReactor("update", "replicationcontrollers", func(action clientgotesting.Action) (handled bool, ret runtime.Object, err error) {
+				updatedDeployment = action.(clientgotesting.UpdateAction).GetObject().(*corev1.ReplicationController)
+				return true, updatedDeployment, nil
+			})
+
+			deployment, _ := appsutil.MakeDeployment(appstest.OkDeploymentConfig(1))
+			deployment.CreationTimestamp = metav1.Now()
+			deployment.Annotations[appsv1.DeploymentStatusAnnotation] = string(phase)
+			appsutil.SetCancelledByUserReason(deployment)
+
+			original := deployment.DeepCopy()
+
+			controller := okDeploymentController(client, deployment, nil, true, corev1.PodSucceeded)
+
+			if err := controller.handle(deployment, false); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if diff := cmp.Diff(original, deployment); diff != "" {
+				t.Errorf("handle mutated the cached deployment (-want +got):\n%s", diff)
+			}
+
+			if updatedDeployment == nil {
+				t.Fatalf("expected deployment update")
+			}
+			if e, a := appsv1.DeploymentStatusComplete, appsutil.DeploymentStatusFor(updatedDeployment); e != a {
+				t.Errorf("expected deployment status %q, got %q", e, a)
+			}
+			if appsutil.IsDeploymentCancelled(updatedDeployment) {
+				t.Errorf("expected cancelled annotation to be removed, got annotations: %v", updatedDeployment.Annotations)
+			}
+			if _, ok := updatedDeployment.Annotations[appsv1.DeploymentStatusReasonAnnotation]; ok {
+				t.Errorf("expected status reason annotation to be removed, got annotations: %v", updatedDeployment.Annotations)
+			}
+		})
+	}
+}
