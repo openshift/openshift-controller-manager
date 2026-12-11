@@ -21,6 +21,7 @@ import (
 	imagecontroller "github.com/openshift/openshift-controller-manager/pkg/image/controller"
 	imagesignaturecontroller "github.com/openshift/openshift-controller-manager/pkg/image/controller/signature"
 	imagetriggercontroller "github.com/openshift/openshift-controller-manager/pkg/image/controller/trigger"
+	metrics "github.com/openshift/openshift-controller-manager/pkg/image/metrics/prometheus"
 	triggerannotations "github.com/openshift/openshift-controller-manager/pkg/image/trigger/annotations"
 	triggerbuildconfigs "github.com/openshift/openshift-controller-manager/pkg/image/trigger/buildconfigs"
 	triggerdeploymentconfigs "github.com/openshift/openshift-controller-manager/pkg/image/trigger/deploymentconfigs"
@@ -167,27 +168,35 @@ func RunImageImportController(ctx *ControllerContext) (bool, error) {
 		ctx.ClientBuilder.OpenshiftImageClientOrDie(infraImageImportControllerServiceAccountName),
 		informer,
 	)
-	go controller.Run(50, ctx.Stop)
 
 	// TODO control this using enabled and disabled controllers
-	if ctx.OpenshiftControllerConfig.ImageImport.DisableScheduledImport {
-		return true, nil
+	var scheduledController *imagecontroller.ScheduledImageStreamController
+	var cbCollectScheduledCounts metrics.QueuedImageStreamFetcher
+	if !ctx.OpenshiftControllerConfig.ImageImport.DisableScheduledImport {
+		scheduledController = imagecontroller.NewScheduledImageStreamController(
+			ctx.ClientBuilder.OpenshiftImageClientOrDie(infraImageImportControllerServiceAccountName),
+			informer,
+			imagecontroller.ScheduledImageStreamControllerOptions{
+				Resync: time.Duration(ctx.OpenshiftControllerConfig.ImageImport.ScheduledImageImportMinimumIntervalSeconds) * time.Second,
+
+				Enabled:                  !ctx.OpenshiftControllerConfig.ImageImport.DisableScheduledImport,
+				DefaultBucketSize:        4,
+				MaxImageImportsPerMinute: ctx.OpenshiftControllerConfig.ImageImport.MaxScheduledImageImportsPerMinute,
+			},
+		)
+
+		cbCollectScheduledCounts = scheduledController.MetricsCollector()
+		controller.SetNotifier(scheduledController)
 	}
 
-	scheduledController := imagecontroller.NewScheduledImageStreamController(
-		ctx.ClientBuilder.OpenshiftImageClientOrDie(infraImageImportControllerServiceAccountName),
-		informer,
-		imagecontroller.ScheduledImageStreamControllerOptions{
-			Resync: time.Duration(ctx.OpenshiftControllerConfig.ImageImport.ScheduledImageImportMinimumIntervalSeconds) * time.Second,
+	// Register the metrics before starting the controllers, so that a scrape can never reach a
+	// collector whose callbacks are not all in place yet.
+	metrics.RegisterImportCollector(controller.MetricsCollector(), cbCollectScheduledCounts)
 
-			Enabled:                  !ctx.OpenshiftControllerConfig.ImageImport.DisableScheduledImport,
-			DefaultBucketSize:        4,
-			MaxImageImportsPerMinute: ctx.OpenshiftControllerConfig.ImageImport.MaxScheduledImageImportsPerMinute,
-		},
-	)
-
-	controller.SetNotifier(scheduledController)
-	go scheduledController.Run(ctx.Stop)
+	go controller.Run(50, ctx.Stop)
+	if scheduledController != nil {
+		go scheduledController.Run(ctx.Stop)
+	}
 
 	return true, nil
 }
