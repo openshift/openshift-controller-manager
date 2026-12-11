@@ -58,6 +58,12 @@ func (c *ImageStreamController) SetNotifier(n Notifier) {
 	c.notifier = n
 }
 
+// MetricsCollector returns the callback that reports this controller's import counters. It is safe
+// to call before Run, so the caller can register the metrics before starting the controller.
+func (c *ImageStreamController) MetricsCollector() metrics.QueuedImageStreamFetcher {
+	return c.importCounter.Collect
+}
+
 // Run begins watching and syncing.
 func (c *ImageStreamController) Run(workers int, stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
@@ -74,8 +80,6 @@ func (c *ImageStreamController) Run(workers int, stopCh <-chan struct{}) {
 	for i := 0; i < workers; i++ {
 		go wait.Until(c.worker, time.Second, stopCh)
 	}
-
-	metrics.InitializeImportCollector(false, c.importCounter.Collect)
 
 	<-stopCh
 	klog.Infof("Shutting down image stream controller")

@@ -61,6 +61,12 @@ func (s *ScheduledImageStreamController) Importing(stream *imagev1.ImageStream) 
 	s.scheduler.Delay(key)
 }
 
+// MetricsCollector returns the callback that reports this controller's import counters. It is safe
+// to call before Run, so the caller can register the metrics before starting the controller.
+func (s *ScheduledImageStreamController) MetricsCollector() metrics.QueuedImageStreamFetcher {
+	return s.importCounter.Collect
+}
+
 // Run begins watching and syncing.
 func (s *ScheduledImageStreamController) Run(stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
@@ -74,8 +80,6 @@ func (s *ScheduledImageStreamController) Run(stopCh <-chan struct{}) {
 	}
 
 	go s.scheduler.RunUntil(stopCh)
-
-	metrics.InitializeImportCollector(true, s.importCounter.Collect)
 
 	<-stopCh
 	klog.Infof("Shutting down image stream controller")
