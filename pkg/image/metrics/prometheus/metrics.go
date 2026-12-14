@@ -55,10 +55,14 @@ var (
 	)
 
 	isc          = importStatusCollector{}
-	registerLock = sync.Mutex{}
+	registerOnce = sync.Once{}
 )
 
 type importStatusCollector struct {
+	// cbCollectISCounts and cbCollectScheduledCounts are set once by RegisterImportCollector,
+	// before the collector is handed to Prometheus, and are never written again. Collect may
+	// therefore read them from scrape goroutines without synchronization.
+	// cbCollectScheduledCounts is nil when scheduled image imports are disabled.
 	cbCollectISCounts        QueuedImageStreamFetcher
 	cbCollectScheduledCounts QueuedImageStreamFetcher
 	isCreated                bool
@@ -66,26 +70,23 @@ type importStatusCollector struct {
 	createLock               sync.RWMutex
 }
 
-// InitializeImportCollector is supposed to be called by image import controllers when they are prepared to
-// serve requests. Once all the controllers register their callbacks, the collector registers the metrics with
-// the prometheus.
-func InitializeImportCollector(
-	scheduled bool,
+// RegisterImportCollector registers the image import metrics with Prometheus. It is called once, by
+// RunImageImportController, with the callbacks of every image import controller that is going to run.
+//
+// Both callbacks are stored before the collector is registered, so a scrape can never observe the
+// collector in a half initialized state. cbCollectScheduledCounts is nil when scheduled image imports
+// are disabled and the scheduled controller is therefore never started.
+func RegisterImportCollector(
 	cbCollectISCounts QueuedImageStreamFetcher,
+	cbCollectScheduledCounts QueuedImageStreamFetcher,
 ) {
-	registerLock.Lock()
-	defer registerLock.Unlock()
-
-	if scheduled {
-		isc.cbCollectScheduledCounts = cbCollectISCounts
-	} else {
+	registerOnce.Do(func() {
 		isc.cbCollectISCounts = cbCollectISCounts
-	}
+		isc.cbCollectScheduledCounts = cbCollectScheduledCounts
 
-	if !isc.IsCreated() {
 		legacyregistry.MustRegister(&isc)
 		klog.V(4).Info("Image import controller metrics registered with prometherus")
-	}
+	})
 }
 
 // Create satisfies the k8s metrics.Registerable interface. It is called when the metric is
@@ -117,6 +118,12 @@ func (isc *importStatusCollector) Collect(ch chan<- prometheus.Metric) {
 	} else {
 		pushSuccessCounts("false", successCounts, ch)
 		pushErrorCounts("false", errorCounts, ch)
+	}
+
+	// The scheduled image import controller does not run when scheduled imports are disabled, so it
+	// contributes no counters and exports no scheduled series at all.
+	if isc.cbCollectScheduledCounts == nil {
+		return
 	}
 
 	successCounts, errorCounts, err = isc.cbCollectScheduledCounts()
